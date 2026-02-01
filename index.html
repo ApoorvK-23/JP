@@ -1,0 +1,726 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+  <title>Jaishree Quest</title>
+  <style>
+    html,body{margin:0;height:100%;background:#070814;overflow:hidden;font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial}
+    canvas{display:block;width:100vw;height:100vh;touch-action:none;}
+    .hint{
+      position:fixed;left:50%;transform:translateX(-50%);
+      bottom:14px;color:rgba(255,255,255,.78);
+      background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.14);
+      padding:10px 12px;border-radius:16px;backdrop-filter: blur(10px);
+      font-size:13px;user-select:none;pointer-events:none;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="c"></canvas>
+  <div class="hint" id="hint">Tap “Start” when you’re emotionally prepared 😌</div>
+
+<script>
+(() => {
+  const GIRL_NAME = "Jaishree";
+
+  const canvas = document.getElementById("c");
+  const ctx = canvas.getContext("2d");
+
+  function resize(){
+    const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+    canvas.width = Math.floor(innerWidth * dpr);
+    canvas.height = Math.floor(innerHeight * dpr);
+    canvas.style.width = innerWidth + "px";
+    canvas.style.height = innerHeight + "px";
+    ctx.setTransform(dpr,0,0,dpr,0,0);
+  }
+  addEventListener("resize", resize);
+  resize();
+
+  const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+  const lerp=(a,b,t)=>a+(b-a)*t;
+  const easeOut=t=>1-Math.pow(1-t,3);
+  const rand=(a,b)=>a+Math.random()*(b-a);
+
+  // Prevent scroll bounce on iOS
+  document.body.addEventListener("touchmove", (e)=>e.preventDefault(), {passive:false});
+
+  // --- State ---
+  let t0 = performance.now();
+  let time = 0;
+
+  const state = {
+    mode: "intro", // intro -> play -> win -> reveal
+    score: 0,
+    target: 12,
+    sceneT: 0,
+    vignette: 0.25,
+    camShake: 0,
+    camShakeMag: 0
+  };
+
+  // --- Characters ---
+  const guy = {
+    x: innerWidth*0.18,
+    y: innerHeight*0.78,
+    bob: 0,
+    throwKick: 0
+  };
+
+  // Jaishree now moves freely (x + y)
+  const jaishree = {
+    x: innerWidth*0.72,
+    y: innerHeight*0.70,
+    targetX: innerWidth*0.72,
+    targetY: innerHeight*0.70,
+    r: 24,
+    bob: 0,
+    blush: 0,
+    appear: 0
+  };
+
+  // --- Hearts projectiles ---
+  const hearts = [];
+  function throwHeart(kind="normal"){
+    const startX = guy.x + 40;
+    const startY = guy.y - 30;
+
+    // aim around the right side but wide spread
+    const targetX = rand(innerWidth*0.40, innerWidth*0.96);
+    const targetY = rand(innerHeight*0.22, innerHeight*0.86);
+
+    const dur = rand(0.95, 1.35);
+    const bonus = (kind==="bonus");
+
+    hearts.push({
+      t: 0, dur,
+      x0: startX, y0: startY,
+      x1: targetX, y1: targetY,
+      arc: rand(80, 150),
+      r: bonus ? 18 : rand(12,16),
+      rot: rand(-2,2),
+      kind,
+      caught:false,
+      x:startX, y:startY
+    });
+
+    guy.throwKick = 1;
+    state.camShake = 0.10;
+    state.camShakeMag = 3;
+  }
+
+  // --- Particles ---
+  const particles=[];
+  function burst(x,y,n=14){
+    for(let i=0;i<n;i++){
+      const a=Math.random()*Math.PI*2;
+      const s=90+Math.random()*220;
+      particles.push({x,y, vx:Math.cos(a)*s, vy:Math.sin(a)*s - 60, life:0.45+Math.random()*0.4, r:1.8+Math.random()*2.8});
+    }
+  }
+
+  // --- UI Buttons ---
+  const buttons = {
+    start: {label:"Start ▶", x:0,y:0,w:0,h:0},
+    yes: {label:"Yes 💘", x:0,y:0,w:0,h:0},
+    dessert: {label:"No 😔", x:0,y:0,w:0,h:0}
+  };
+
+  // Single reveal card content (no overlap)
+  let revealTitle = "";
+  let revealText  = "";
+
+  function setRevealQuestion(){
+    revealTitle = `Okay ${GIRL_NAME}… serious question 👀`;
+    revealText  = "Will you be my Valentine? I promise: cute vibes, good food, and I’ll behave. Probably.";
+  }
+  function setFinal(msg){
+    revealTitle = "It’s official 💖";
+    revealText  = msg;
+    jaishree.blush = 1;
+    state.camShake = 0.26;
+    state.camShakeMag = 5;
+    burst(innerWidth*0.62, innerHeight*0.34, 36);
+  }
+
+  // --- Subtitles ---
+  const subtitles = [];
+  function addSubtitle(text){ subtitles.push({text, t:0, life:1.6}); }
+  function updateSubtitles(dt){
+    for(const s of subtitles) s.t+=dt;
+    for(let i=subtitles.length-1;i>=0;i--) if(subtitles[i].t>subtitles[i].life) subtitles.splice(i,1);
+  }
+
+  // --- Touch drag: move Jaishree anywhere ---
+  let dragging=false;
+  function getPoint(e){
+    const touch = e.touches ? e.touches[0] : e;
+    return {x: touch.clientX, y: touch.clientY};
+  }
+  canvas.addEventListener("pointerdown", (e)=>{
+    dragging=true;
+    const p=getPoint(e);
+    if(state.mode==="play"){
+      jaishree.targetX = clamp(p.x, innerWidth*0.22, innerWidth*0.96);
+      jaishree.targetY = clamp(p.y, innerHeight*0.18, innerHeight*0.90);
+    }
+  });
+  canvas.addEventListener("pointermove", (e)=>{
+    if(!dragging) return;
+    const p=getPoint(e);
+    if(state.mode==="play"){
+      jaishree.targetX = clamp(p.x, innerWidth*0.22, innerWidth*0.96);
+      jaishree.targetY = clamp(p.y, innerHeight*0.18, innerHeight*0.90);
+    }
+  });
+  canvas.addEventListener("pointerup", ()=>dragging=false);
+  canvas.addEventListener("pointercancel", ()=>dragging=false);
+
+  // Click handling for menus/reveal
+  canvas.addEventListener("click", (e)=>{
+    const mx=e.clientX, my=e.clientY;
+
+    if(state.mode==="intro"){
+      const b=buttons.start;
+      if(mx>=b.x && mx<=b.x+b.w && my>=b.y && my<=b.y+b.h) startGame();
+      return;
+    }
+
+    if(state.mode==="reveal"){
+      const b1=buttons.yes, b2=buttons.dessert;
+      if(mx>=b1.x && mx<=b1.x+b1.w && my>=b1.y && my<=b1.y+b1.h){
+        setFinal(`Wooohooooo lets gooooooo. Balle Balleeeee. Dancey Dancey.`);
+      } else if(mx>=b2.x && mx<=b2.x+b2.w && my>=b2.y && my<=b2.y+b2.h){
+        setFinal(`INVALID, NOT ALLOWED, HELLO EXCUSE???, WHAT THE HELLY???, PITAYI CHAHIYE KYA???, ERROR 404???. GO BACK AND TRY AGAIN. HUH`);
+      }
+    }
+  });
+
+  function startGame(){
+    state.mode="play";
+    state.sceneT=0;
+    state.score=0;
+    hearts.length=0;
+    particles.length=0;
+    jaishree.appear=0;
+    jaishree.blush=0;
+    state.vignette=0.25;
+
+    document.getElementById("hint").textContent = `Drag ${GIRL_NAME} anywhere ➜ Catch 12 hearts 💗`;
+    addSubtitle(`${GIRL_NAME} has entered the movie.`);
+    for(let i=0;i<4;i++) throwHeart("normal");
+  }
+
+  // --- Draw helpers ---
+  function roundRect(x,y,w,h,r){
+    ctx.beginPath();
+    ctx.moveTo(x+r,y);
+    ctx.arcTo(x+w,y,x+w,y+h,r);
+    ctx.arcTo(x+w,y+h,x,y+h,r);
+    ctx.arcTo(x,y+h,x,y,r);
+    ctx.arcTo(x,y,x+w,y,r);
+    ctx.closePath();
+  }
+
+  function wrapText(text, x, y, maxW, lineH){
+    const parts = text.split("\n");
+    for(let p=0;p<parts.length;p++){
+      const words=parts[p].split(" ");
+      let line="";
+      for(let i=0;i<words.length;i++){
+        const test=line+words[i]+" ";
+        if(ctx.measureText(test).width > maxW && i>0){
+          ctx.fillText(line, x, y);
+          line=words[i]+" ";
+          y+=lineH;
+        } else line=test;
+      }
+      ctx.fillText(line, x, y);
+      y+=lineH;
+    }
+  }
+
+  function drawBackground(){
+    const g = ctx.createLinearGradient(0,0, innerWidth, innerHeight);
+    g.addColorStop(0, "#0b102a");
+    g.addColorStop(0.55, "#190a2e");
+    g.addColorStop(1, "#070814");
+    ctx.fillStyle = g;
+    ctx.fillRect(0,0,innerWidth,innerHeight);
+
+    ctx.globalAlpha = 0.22;
+    ctx.fillStyle = "white";
+    for(let i=0;i<44;i++){
+      const x = (i*97 + time*26) % innerWidth;
+      const y = (i*53 + time*18) % innerHeight;
+      ctx.beginPath(); ctx.arc(x,y, (i%3===0?1.2:0.8), 0, Math.PI*2); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    function orb(x,y,r,c){
+      const gg = ctx.createRadialGradient(x,y,0, x,y,r);
+      gg.addColorStop(0, c);
+      gg.addColorStop(1, "rgba(0,0,0,0)");
+      ctx.fillStyle = gg;
+      ctx.beginPath(); ctx.arc(x,y,r,0,Math.PI*2); ctx.fill();
+    }
+    orb(innerWidth*0.18, innerHeight*0.18, 260, "rgba(255,80,190,.16)");
+    orb(innerWidth*0.88, innerHeight*0.12, 240, "rgba(120,110,255,.16)");
+    orb(innerWidth*0.78, innerHeight*0.78, 320, "rgba(255,180,90,.08)");
+
+    ctx.fillStyle = "rgba(255,255,255,.04)";
+    ctx.fillRect(0, innerHeight*0.80, innerWidth, innerHeight*0.20);
+  }
+
+  function drawVignette(strength){
+    if(strength<=0) return;
+    const x=innerWidth/2, y=innerHeight/2;
+    const r=Math.max(innerWidth,innerHeight)*0.75;
+    const gg=ctx.createRadialGradient(x,y,r*0.2, x,y,r);
+    gg.addColorStop(0,"rgba(0,0,0,0)");
+    gg.addColorStop(1,`rgba(0,0,0,${0.55*strength})`);
+    ctx.fillStyle=gg;
+    ctx.fillRect(0,0,innerWidth,innerHeight);
+  }
+
+  function drawHeart(x,y,r,rot=0,alpha=1,bonus=false){
+    ctx.save();
+    ctx.translate(x,y);
+    ctx.rotate(rot);
+    ctx.globalAlpha = alpha;
+
+    ctx.fillStyle = bonus ? "rgba(255,230,120,.92)" : "rgba(255,90,200,.92)";
+    ctx.beginPath();
+    const s=r;
+    ctx.moveTo(0, s*0.35);
+    ctx.bezierCurveTo(0, -s*0.2, -s*0.85, -s*0.2, -s*0.85, s*0.25);
+    ctx.bezierCurveTo(-s*0.85, s*0.8, 0, s*1.05, 0, s*1.35);
+    ctx.bezierCurveTo(0, s*1.05, s*0.85, s*0.8, s*0.85, s*0.25);
+    ctx.bezierCurveTo(s*0.85, -s*0.2, 0, -s*0.2, 0, s*0.35);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = "rgba(255,255,255,.28)";
+    ctx.beginPath();
+    ctx.ellipse(-s*0.22, s*0.15, s*0.18, s*0.28, -0.6, 0, Math.PI*2);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  function drawGuy(){
+    const x=guy.x, y=guy.y + Math.sin(guy.bob)*3;
+    const kick = guy.throwKick;
+
+    ctx.fillStyle="rgba(0,0,0,.22)";
+    ctx.beginPath(); ctx.ellipse(x, y+34, 28, 10, 0, 0, Math.PI*2); ctx.fill();
+
+    ctx.fillStyle="rgba(255,255,255,.86)";
+    roundRect(x-18, y-6, 36, 44, 14); ctx.fill();
+
+    ctx.fillStyle="rgba(255,255,255,.92)";
+    ctx.beginPath(); ctx.arc(x, y-22, 18, 0, Math.PI*2); ctx.fill();
+
+    // hair
+    ctx.fillStyle="rgba(40,40,60,.75)";
+    ctx.beginPath();
+    ctx.arc(x-2, y-27, 16, Math.PI*1.05, Math.PI*1.95);
+    ctx.closePath(); ctx.fill();
+
+    // ✅ CAP (simple baseball cap)
+    ctx.fillStyle="rgba(255,255,255,.85)";
+    ctx.beginPath();
+    ctx.arc(x, y-28, 16, Math.PI*1.05, Math.PI*1.95);
+    ctx.closePath(); ctx.fill();
+    // brim
+    ctx.fillStyle="rgba(255,255,255,.75)";
+    ctx.beginPath();
+    ctx.ellipse(x+10, y-24, 12, 6, -0.25, 0, Math.PI*2);
+    ctx.fill();
+
+    // eyes + smile
+    ctx.fillStyle="rgba(20,20,30,.85)";
+    ctx.beginPath(); ctx.arc(x-6, y-23, 2.2, 0, Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.arc(x+6, y-23, 2.2, 0, Math.PI*2); ctx.fill();
+    ctx.strokeStyle="rgba(20,20,30,.75)";
+    ctx.lineWidth=2;
+    ctx.beginPath(); ctx.arc(x, y-18, 6, 0.1*Math.PI, 0.9*Math.PI); ctx.stroke();
+
+    // throwing arm
+    ctx.strokeStyle="rgba(255,255,255,.85)";
+    ctx.lineWidth=4;
+    ctx.lineCap="round";
+    ctx.beginPath();
+    ctx.moveTo(x+6, y-4);
+    ctx.lineTo(x+22 + kick*8, y-18 - kick*8);
+    ctx.stroke();
+
+    drawHeart(x+30 + kick*8, y-20 - kick*10, 6, Math.sin(time*3)*0.2, 0.9, false);
+  }
+
+  function drawJaishree(){
+    const a = easeOut(clamp(jaishree.appear,0,1));
+    const x = lerp(innerWidth*1.10, jaishree.x, a);
+    const y = lerp(innerHeight*0.90, jaishree.y, a) + Math.sin(jaishree.bob)*2;
+
+    ctx.fillStyle="rgba(0,0,0,.22)";
+    ctx.beginPath(); ctx.ellipse(x, y+34, 30, 10, 0, 0, Math.PI*2); ctx.fill();
+
+    ctx.fillStyle="rgba(255,255,255,.82)";
+    roundRect(x-20, y-6, 40, 46, 16); ctx.fill();
+
+    ctx.fillStyle="rgba(255,255,255,.92)";
+    ctx.beginPath(); ctx.arc(x, y-22, 18, 0, Math.PI*2); ctx.fill();
+
+    // LONGER HAIR (back + sides)
+    ctx.fillStyle = "rgba(60,45,70,.86)";
+
+    // back hair
+    ctx.beginPath();
+    ctx.arc(x, y-24, 22, Math.PI*0.9, Math.PI*2.1);
+    ctx.lineTo(x+22, y+18);
+    ctx.quadraticCurveTo(x, y-110, x-22, y+18);
+    ctx.closePath();
+    ctx.fill();
+
+    // side strands
+    ctx.beginPath();
+    ctx.roundRect(x-24, y-10, 10, 32, 8); // left strand
+    ctx.roundRect(x+14, y-10, 10, 32, 8); // right strand
+    ctx.fill();
+
+    // glasses
+    ctx.strokeStyle="rgba(25,25,35,.90)";
+    ctx.lineWidth=2.6;
+    ctx.beginPath(); ctx.roundRect(x-14, y-27, 12, 9, 3); ctx.stroke();
+    ctx.beginPath(); ctx.roundRect(x+2,  y-27, 12, 9, 3); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x-2, y-23); ctx.lineTo(x+2, y-23); ctx.stroke();
+
+    ctx.fillStyle="rgba(20,20,30,.85)";
+    ctx.beginPath(); ctx.arc(x-8, y-23, 2.1, 0, Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.arc(x+8, y-23, 2.1, 0, Math.PI*2); ctx.fill();
+    ctx.strokeStyle="rgba(20,20,30,.75)";
+    ctx.lineWidth=2;
+    ctx.beginPath(); ctx.arc(x, y-18, 6, 0.15*Math.PI, 0.85*Math.PI); ctx.stroke();
+
+    if(jaishree.blush>0){
+      ctx.globalAlpha = 0.35*jaishree.blush;
+      ctx.fillStyle = "rgba(255,110,160,1)";
+      ctx.beginPath(); ctx.arc(x-10, y-16, 4.2, 0, Math.PI*2); ctx.fill();
+      ctx.beginPath(); ctx.arc(x+10, y-16, 4.2, 0, Math.PI*2); ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+
+    if(state.mode==="play"){
+      ctx.globalAlpha=0.10;
+      ctx.strokeStyle="rgba(255,255,255,1)";
+      ctx.lineWidth=2;
+      ctx.beginPath(); ctx.arc(x, y, jaishree.r, 0, Math.PI*2); ctx.stroke();
+      ctx.globalAlpha=1;
+    }
+  }
+
+  function drawHUD(){
+    const pad=14;
+    const w=Math.min(460, innerWidth-2*pad);
+    const x=(innerWidth-w)/2, y=16;
+
+    ctx.fillStyle="rgba(255,255,255,.08)";
+    roundRect(x,y,w,36,16); ctx.fill();
+    ctx.strokeStyle="rgba(255,255,255,.14)";
+    ctx.lineWidth=1;
+    roundRect(x,y,w,36,16); ctx.stroke();
+
+    ctx.fillStyle="rgba(255,255,255,.85)";
+    ctx.font="600 14px system-ui";
+    ctx.fillText(`Caught: ${state.score}/${state.target}`, x+14, y+23);
+
+    const px=x+130, py=y+12, pw=w-144, ph=12;
+    ctx.fillStyle="rgba(255,255,255,.10)";
+    roundRect(px,py,pw,ph,10); ctx.fill();
+    const f = clamp(state.score/state.target, 0, 1);
+    const grad=ctx.createLinearGradient(px,py,px+pw,py);
+    grad.addColorStop(0,"rgba(255,90,200,.95)");
+    grad.addColorStop(1,"rgba(140,120,255,.95)");
+    ctx.fillStyle=grad;
+    roundRect(px,py,pw*f,ph,10); ctx.fill();
+  }
+
+  function drawCard(title, text, yFrac=0.14){
+    const w=Math.min(580, innerWidth*0.92);
+    const x=(innerWidth-w)/2;
+    const y=innerHeight*yFrac;
+
+    ctx.globalAlpha = 0.96;
+    ctx.fillStyle="rgba(255,255,255,.08)";
+    roundRect(x,y,w,210,22); ctx.fill();
+    ctx.strokeStyle="rgba(255,255,255,.14)";
+    ctx.lineWidth=1;
+    roundRect(x,y,w,210,22); ctx.stroke();
+
+    ctx.fillStyle="rgba(255,255,255,.92)";
+    ctx.font="800 24px system-ui";
+    ctx.fillText(title, x+18, y+46);
+
+    ctx.fillStyle="rgba(255,255,255,.74)";
+    ctx.font="500 15px system-ui";
+    wrapText(text, x+18, y+78, w-36, 20);
+
+    ctx.globalAlpha = 1;
+  }
+
+  function drawStartButton(){
+    const bw = Math.min(280, innerWidth*0.78);
+    const bh = 54;
+    const y = innerHeight*0.62;
+    buttons.start.w=bw; buttons.start.h=bh;
+    buttons.start.x=(innerWidth-bw)/2; buttons.start.y=y;
+
+    const g = ctx.createLinearGradient(buttons.start.x,buttons.start.y,buttons.start.x+bw,buttons.start.y);
+    g.addColorStop(0,"rgba(255,90,200,.95)");
+    g.addColorStop(1,"rgba(140,120,255,.95)");
+    ctx.fillStyle=g;
+    roundRect(buttons.start.x,buttons.start.y,bw,bh,18); ctx.fill();
+    ctx.strokeStyle="rgba(255,255,255,.18)";
+    ctx.lineWidth=1;
+    roundRect(buttons.start.x,buttons.start.y,bw,bh,18); ctx.stroke();
+
+    ctx.fillStyle="rgba(255,255,255,.95)";
+    ctx.font="800 16px system-ui";
+    const tw=ctx.measureText(buttons.start.label).width;
+    ctx.fillText(buttons.start.label, buttons.start.x+(bw-tw)/2, buttons.start.y+34);
+  }
+
+  function drawRevealButtons(){
+    const bw = Math.min(280, innerWidth*0.78);
+    const bh = 54;
+    const gap=12;
+    const startY = innerHeight*0.62;
+
+    buttons.yes.w=bw; buttons.yes.h=bh;
+    buttons.yes.x=(innerWidth-bw)/2; buttons.yes.y=startY;
+    let g = ctx.createLinearGradient(buttons.yes.x,buttons.yes.y,buttons.yes.x+bw,buttons.yes.y);
+    g.addColorStop(0,"rgba(255,90,200,.95)");
+    g.addColorStop(1,"rgba(140,120,255,.95)");
+    ctx.fillStyle=g;
+    roundRect(buttons.yes.x,buttons.yes.y,bw,bh,18); ctx.fill();
+    ctx.strokeStyle="rgba(255,255,255,.18)";
+    ctx.lineWidth=1;
+    roundRect(buttons.yes.x,buttons.yes.y,bw,bh,18); ctx.stroke();
+    ctx.fillStyle="rgba(255,255,255,.95)";
+    ctx.font="800 16px system-ui";
+    let tw=ctx.measureText(buttons.yes.label).width;
+    ctx.fillText(buttons.yes.label, buttons.yes.x+(bw-tw)/2, buttons.yes.y+34);
+
+    buttons.dessert.w=bw; buttons.dessert.h=bh;
+    buttons.dessert.x=(innerWidth-bw)/2; buttons.dessert.y=startY+bh+gap;
+    ctx.fillStyle="rgba(255,255,255,.10)";
+    roundRect(buttons.dessert.x,buttons.dessert.y,bw,bh,18); ctx.fill();
+    ctx.strokeStyle="rgba(255,255,255,.16)";
+    ctx.lineWidth=1;
+    roundRect(buttons.dessert.x,buttons.dessert.y,bw,bh,18); ctx.stroke();
+    ctx.fillStyle="rgba(255,255,255,.92)";
+    ctx.font="800 16px system-ui";
+    tw=ctx.measureText(buttons.dessert.label).width;
+    ctx.fillText(buttons.dessert.label, buttons.dessert.x+(bw-tw)/2, buttons.dessert.y+34);
+  }
+
+  function drawSubtitles(){
+    if(subtitles.length===0) return;
+    const s=subtitles[0];
+    const a = 1 - clamp((s.t - 1.2)/0.4, 0, 1);
+    ctx.globalAlpha = 0.9*a;
+
+    const text=s.text;
+    ctx.font="700 14px system-ui";
+    const tw=ctx.measureText(text).width;
+    const w=Math.min(innerWidth*0.92, tw+28);
+    const x=(innerWidth-w)/2;
+    const y=innerHeight*0.86;
+
+    ctx.fillStyle="rgba(0,0,0,.35)";
+    roundRect(x,y,w,36,14); ctx.fill();
+    ctx.strokeStyle="rgba(255,255,255,.12)";
+    ctx.lineWidth=1;
+    roundRect(x,y,w,36,14); ctx.stroke();
+
+    ctx.fillStyle="rgba(255,255,255,.92)";
+    ctx.fillText(text, x+(w-tw)/2, y+24);
+    ctx.globalAlpha=1;
+  }
+
+  function withCamera(fn){
+    const shake = state.camShake>0 ? state.camShakeMag * state.camShake : 0;
+    const sx = (Math.random()*2-1)*shake;
+    const sy = (Math.random()*2-1)*shake;
+    ctx.save(); ctx.translate(sx,sy); fn(); ctx.restore();
+  }
+
+  function update(dt){
+    time += dt;
+    state.sceneT += dt;
+
+    guy.x = innerWidth*0.18;
+    guy.y = innerHeight*0.78;
+
+    guy.bob += dt*2.2;
+    if(state.camShake>0) state.camShake = Math.max(0, state.camShake - dt*2.2);
+    if(guy.throwKick>0) guy.throwKick = Math.max(0, guy.throwKick - dt*5.0);
+
+    jaishree.x = lerp(jaishree.x, jaishree.targetX, 0.22);
+    jaishree.y = lerp(jaishree.y, jaishree.targetY, 0.22);
+    jaishree.bob += dt*2.8;
+    jaishree.appear = clamp(jaishree.appear + dt*0.9, 0, 1);
+
+    updateSubtitles(dt);
+
+    for(const p of particles){
+      p.life -= dt;
+      p.x += p.vx*dt;
+      p.y += p.vy*dt;
+      p.vy += 280*dt;
+    }
+    for(let i=particles.length-1;i>=0;i--) if(particles[i].life<=0) particles.splice(i,1);
+
+    if(state.mode==="intro"){
+      document.getElementById("hint").textContent = "Tap Start when you’re ready 😌";
+      return;
+    }
+
+    if(state.mode==="play"){
+      if(state.sceneT > 0.55){
+        state.sceneT = 0;
+        throwHeart(Math.random()<0.18 ? "bonus" : "normal");
+      }
+
+      for(const h of hearts){
+        h.t += dt;
+        const u = clamp(h.t/h.dur, 0, 1);
+        h.x = lerp(h.x0, h.x1, u);
+        h.y = lerp(h.y0, h.y1, u) - Math.sin(u*Math.PI)*h.arc;
+
+        const dx = h.x - jaishree.x;
+        const dy = h.y - jaishree.y;
+        const hit = (dx*dx + dy*dy) < (jaishree.r + h.r*0.6) ** 2;
+
+        if(!h.caught && hit){
+          h.caught=true;
+          const add = (h.kind==="bonus") ? 2 : 1;
+          state.score += add;
+
+          state.camShake = 0.14;
+          state.camShakeMag = (h.kind==="bonus") ? 6 : 4;
+          burst(h.x,h.y, (h.kind==="bonus") ? 22 : 12);
+          jaishree.blush = clamp(jaishree.blush + (h.kind==="bonus"?0.24:0.14), 0, 1);
+
+          if(Math.random()<0.35){
+            const lines = [
+              `${GIRL_NAME} caught it. Calm. Iconic.`,
+              "He threw hearts. She said: mine.",
+              "Bollywood music intensifies 🎶",
+              "This is not a drill. This is romance.",
+              "Plot twist: she’s winning."
+            ];
+            addSubtitle(lines[Math.floor(Math.random()*lines.length)]);
+          }
+        }
+      }
+
+      for(let i=hearts.length-1;i>=0;i--){
+        if(hearts[i].caught || hearts[i].t > hearts[i].dur + 0.25) hearts.splice(i,1);
+      }
+
+      if(state.score >= state.target){
+        state.mode="win";
+        state.sceneT=0;
+        state.vignette=0.6;
+        document.getElementById("hint").textContent = "Montage unlocked 🎬💞";
+        addSubtitle("Romcom ending unlocked ✅");
+        for(let i=0;i<6;i++) throwHeart("normal");
+      }
+      return;
+    }
+
+    if(state.mode==="win"){
+      state.vignette = lerp(state.vignette, 0.75, 0.03);
+      if(state.sceneT>1.25){
+        state.mode="reveal";
+        state.sceneT=0;
+        setRevealQuestion();
+        document.getElementById("hint").textContent = "Tap a button 💖";
+        addSubtitle("Final scene. No pressure. (Tiny pressure.)");
+      }
+      return;
+    }
+
+    if(state.mode==="reveal"){
+      state.vignette = lerp(state.vignette, 0.55, 0.02);
+      jaishree.blush = lerp(jaishree.blush, jaishree.blush>0.5 ? 0.85 : 0.25, 0.01);
+    }
+  }
+
+  function render(){
+    withCamera(()=>{
+      drawBackground();
+
+      for(const h of hearts){
+        drawHeart(h.x, h.y, h.r, Math.sin(time*2+h.t)*0.25, 0.95, h.kind==="bonus");
+      }
+
+      for(const p of particles){
+        ctx.globalAlpha = clamp(p.life,0,1);
+        ctx.fillStyle="rgba(255,255,255,.75)";
+        ctx.beginPath(); ctx.arc(p.x,p.y, p.r, 0, Math.PI*2); ctx.fill();
+        ctx.globalAlpha=1;
+      }
+
+      drawGuy();
+      drawJaishree();
+
+      if(state.mode==="play") drawHUD();
+
+      if(state.mode==="intro"){
+        const title = `Hi ${GIRL_NAME} 😌`;
+        const joke =
+          "I hope you like breakfast:\n\n" +
+          "BECAUSE\n" +
+          "I Love Jooooooo a waffle lot\n\n" +
+          "Mwahahahaha Hehehehhehe, Please proceed";
+        drawCard(title, joke, 0.12);
+        drawStartButton();
+      }
+
+      if(state.mode==="win"){
+        drawCard("Montage unlocked 🎬💞",
+          `${GIRL_NAME}, you caught enough hearts to unlock the cinematic ending.\nYes, this is ridiculous. Yes, it’s also true love.`,
+          0.12);
+
+        ctx.globalAlpha = clamp((state.sceneT-0.1)/1.2, 0, 0.55);
+        ctx.fillStyle="rgba(0,0,0,1)";
+        ctx.fillRect(0,0,innerWidth,innerHeight);
+        ctx.globalAlpha=1;
+      }
+
+      if(state.mode==="reveal"){
+        drawCard(revealTitle, revealText, 0.12);
+        drawRevealButtons();
+      }
+
+      drawSubtitles();
+      drawVignette(state.vignette);
+    });
+  }
+
+  function loop(now){
+    const dt = Math.min(0.033, (now - t0)/1000);
+    t0 = now;
+    update(dt);
+    render();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
